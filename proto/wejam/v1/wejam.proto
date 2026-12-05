@@ -38,6 +38,8 @@ service WeJam {
   // 切换瞬间到达的消息可能被计入新基线而漏推 —— 这是界面语义的固有歧义。
   rpc WatchMessages(WatchMessagesRequest) returns (stream MessageEvent);
   rpc SendText(SendTextRequest) returns (SendResult);
+  // Callus 增量：把本地图片/GIF 经剪贴板贴进会话（真 GIF 更可能走表情气泡）。
+  rpc SendImage(SendImageRequest) returns (SendResult);
   // 对某条消息执行右键菜单动作（复制 / 转发 / 收藏 / 引用 / 提醒 / 翻译 / 多选）。
   // 删除与撤回属于危险动作，服务端默认拒绝。
   rpc InvokeMessage(InvokeMessageRequest) returns (InvokeMessageResult);
@@ -260,6 +262,12 @@ message MessageEvent {
 message SendTextRequest {
   string chat = 1;   // 目标会话；为空则用当前会话
   string text = 2;
+}
+
+message SendImageRequest {
+  string chat = 1;   // 目标会话；为空则用当前会话
+  bytes data = 2;    // 图片原始字节（建议 GIF）
+  string mime = 3;   // 如 image/gif、image/png；空则按魔数推断
 }
 
 message SendResult {

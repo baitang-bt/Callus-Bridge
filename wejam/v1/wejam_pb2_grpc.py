@@ -92,6 +92,11 @@ class WeJamStub:
                 request_serializer=wejam_dot_v1_dot_wejam__pb2.SendTextRequest.SerializeToString,
                 response_deserializer=wejam_dot_v1_dot_wejam__pb2.SendResult.FromString,
                 _registered_method=True)
+        self.SendImage = channel.unary_unary(
+                '/wejam.v1.WeJam/SendImage',
+                request_serializer=wejam_dot_v1_dot_wejam__pb2.SendImageRequest.SerializeToString,
+                response_deserializer=wejam_dot_v1_dot_wejam__pb2.SendResult.FromString,
+                _registered_method=True)
         self.InvokeMessage = channel.unary_unary(
                 '/wejam.v1.WeJam/InvokeMessage',
                 request_serializer=wejam_dot_v1_dot_wejam__pb2.InvokeMessageRequest.SerializeToString,
@@ -211,6 +216,13 @@ class WeJamServicer:
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def SendImage(self, request, context):
+        """Callus 增量：把本地图片/GIF 经剪贴板贴进会话（真 GIF 更可能走表情气泡）。
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
     def InvokeMessage(self, request, context):
         """对某条消息执行右键菜单动作（复制 / 转发 / 收藏 / 引用 / 提醒 / 翻译 / 多选）。
         删除与撤回属于危险动作，服务端默认拒绝。
@@ -320,6 +332,11 @@ def add_WeJamServicer_to_server(servicer, server):
             'SendText': grpc.unary_unary_rpc_method_handler(
                     servicer.SendText,
                     request_deserializer=wejam_dot_v1_dot_wejam__pb2.SendTextRequest.FromString,
+                    response_serializer=wejam_dot_v1_dot_wejam__pb2.SendResult.SerializeToString,
+            ),
+            'SendImage': grpc.unary_unary_rpc_method_handler(
+                    servicer.SendImage,
+                    request_deserializer=wejam_dot_v1_dot_wejam__pb2.SendImageRequest.FromString,
                     response_serializer=wejam_dot_v1_dot_wejam__pb2.SendResult.SerializeToString,
             ),
             'InvokeMessage': grpc.unary_unary_rpc_method_handler(
@@ -657,6 +674,33 @@ class WeJam:
             target,
             '/wejam.v1.WeJam/SendText',
             wejam_dot_v1_dot_wejam__pb2.SendTextRequest.SerializeToString,
+            wejam_dot_v1_dot_wejam__pb2.SendResult.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def SendImage(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/wejam.v1.WeJam/SendImage',
+            wejam_dot_v1_dot_wejam__pb2.SendImageRequest.SerializeToString,
             wejam_dot_v1_dot_wejam__pb2.SendResult.FromString,
             options,
             channel_credentials,

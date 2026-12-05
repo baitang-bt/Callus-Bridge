@@ -85,6 +85,15 @@ class Client:
         req = wejam_pb2.SendTextRequest(chat=chat, text=text)
         return self._stub.SendText(req, timeout=self.timeout)
 
+    def send_image(self, chat, data, mime=""):
+        """Callus additive: paste image/GIF bytes into the chat."""
+        req = wejam_pb2.SendImageRequest(
+            chat=chat or "",
+            data=bytes(data or b""),
+            mime=mime or "",
+        )
+        return self._stub.SendImage(req, timeout=self.timeout)
+
     def invoke_message(self, chat, index, action):
         req = wejam_pb2.InvokeMessageRequest(chat=chat, index=index, action=action)
         return self._stub.InvokeMessage(req, timeout=self.timeout)

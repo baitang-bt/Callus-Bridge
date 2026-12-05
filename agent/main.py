@@ -313,6 +313,13 @@ class WeJamServicer(wejam_pb2_grpc.WeJamServicer):
         ok, detail = chat.send_text(request.chat, request.text)
         return wejam_pb2.SendResult(ok=ok, detail=detail)
 
+    def SendImage(self, request, context):
+        """Paste image/GIF bytes into the chat via clipboard."""
+        ok, detail = chat.send_image(
+            request.chat, bytes(request.data or b""), mime=request.mime or ""
+        )
+        return wejam_pb2.SendResult(ok=ok, detail=detail)
+
     def InvokeMessage(self, request, context):
         ok, detail, text = message_actions.invoke(request.chat, request.index, request.action)
         return wejam_pb2.InvokeMessageResult(ok=ok, detail=detail, text=text)

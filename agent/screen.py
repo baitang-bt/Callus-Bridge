@@ -16,16 +16,22 @@ from .ui import synchronized
 def capture_root():
     """抓整个 root，返回 PIL.Image。"""
     d = display.Display()
-    root = d.screen().root
-    g = root.get_geometry()
-    raw = root.get_image(0, 0, g.width, g.height, X.ZPixmap, 0xFFFFFFFF)
-    data = raw.data
-    if isinstance(data, str):
-        data = data.encode("latin-1")
-    bpp = len(data) // (g.width * g.height)
-    mode, rawmode = ("RGBA", "BGRA") if (bpp == 4 and g.depth == 32) else ("RGB", "BGRX")
-    return Image.frombytes(mode, (g.width, g.height),
-                           data[: g.width * g.height * bpp], "raw", rawmode)
+    try:
+        root = d.screen().root
+        g = root.get_geometry()
+        raw = root.get_image(0, 0, g.width, g.height, X.ZPixmap, 0xFFFFFFFF)
+        data = raw.data
+        if isinstance(data, str):
+            data = data.encode("latin-1")
+        bpp = len(data) // (g.width * g.height)
+        mode, rawmode = ("RGBA", "BGRA") if (bpp == 4 and g.depth == 32) else ("RGB", "BGRX")
+        return Image.frombytes(mode, (g.width, g.height),
+                               data[: g.width * g.height * bpp], "raw", rawmode)
+    finally:
+        try:
+            d.close()
+        except Exception:
+            pass
 
 
 @synchronized
@@ -86,7 +92,11 @@ def capture_window():
 
 
 def _main_window():
-    """最大的那个可见窗口 = 微信主窗口。"""
+    """最大的那个可见窗口 = 微信主窗口。
+
+    Caller must keep using the returned window on a live Display; do not close
+    the Display opened here before RedirectWindow / get_image finishes.
+    """
     d = display.Display()
     root = d.screen().root
     best = None
@@ -101,6 +111,8 @@ def _main_window():
                 best = (w, g)
         except Exception:
             continue
+    # Intentionally leave Display open: window ids are tied to this connection
+    # and capture_window() opens another Display for Composite ops.
     return best
 
 

@@ -470,6 +470,478 @@ def send_text(chat, text):
     return False, f"消息似乎没有发出（输入框仍有内容），目标 {target}"
 
 
+def _sniff_image_mime(data: bytes, mime: str = "") -> tuple[str, str]:
+    """Return (mime, suffix) from declared mime or magic bytes."""
+    declared = (mime or "").strip().lower()
+    if declared in {"image/gif", "image/png", "image/jpeg", "image/jpg", "image/webp"}:
+        if declared == "image/jpg":
+            declared = "image/jpeg"
+        suffix = {
+            "image/gif": ".gif",
+            "image/png": ".png",
+            "image/jpeg": ".jpg",
+            "image/webp": ".webp",
+        }[declared]
+        return declared, suffix
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif", ".gif"
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png", ".png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg", ".jpg"
+    if len(data) >= 12 and data.startswith(b"RIFF") and data[8:12] == b"WEBP":
+        return "image/webp", ".webp"
+    return "application/octet-stream", ".bin"
+
+
+# Last xclip holder we started; finish by that PID only (never pkill -f).
+_last_xclip_proc = None
+
+# UI sections for SendImage must not hold the lock longer than this.
+_SEND_IMAGE_LOCK_BUDGET_S = 20.0
+
+
+class _XclipHolder:
+    """Track one xclip child PID (xclip 0.13 forks; Popen only sees the parent).
+
+    pid<=0 means no process to clean (clipboard manager already owns the data).
+    """
+
+    def __init__(self, pid: int):
+        self.pid = int(pid)
+
+    def poll(self):
+        """None while alive; 0 after the process has exited (or pid<=0)."""
+        import os
+
+        if self.pid <= 0:
+            return 0
+        try:
+            os.kill(self.pid, 0)
+            return None
+        except OSError:
+            return 0
+
+    def kill(self) -> None:
+        """SIGKILL this holder PID only."""
+        import os
+        import signal
+
+        if self.pid <= 0:
+            return
+        try:
+            os.kill(self.pid, signal.SIGKILL)
+        except OSError:
+            pass
+
+    def wait(self, timeout=None):
+        """Wait until this PID exits; raise TimeoutExpired when still alive."""
+        import os
+        import subprocess
+
+        if self.pid <= 0:
+            return 0
+        deadline = None if timeout is None else (time.time() + float(timeout))
+        while True:
+            try:
+                exited_pid, _status = os.waitpid(self.pid, os.WNOHANG)
+            except ChildProcessError:
+                # Not our child (xclip reparented after fork); fall back to kill check.
+                if self.poll() is not None:
+                    return 0
+                exited_pid = 0
+            if exited_pid == self.pid:
+                return 0
+            if deadline is not None and time.time() >= deadline:
+                raise subprocess.TimeoutExpired(f"xclip:{self.pid}", timeout)
+            time.sleep(0.05)
+
+
+def _x_display_env() -> dict:
+    """Env for X clients; prefer existing DISPLAY, else Callus Xvfb :77."""
+    import os
+
+    env = os.environ.copy()
+    env["DISPLAY"] = (env.get("DISPLAY") or "").strip() or ":77"
+    return env
+
+
+def _find_xclip_by_path(path, *, exclude_pid: int = 0):
+    """Return the newest live xclip -i <path> PID, else None."""
+    from pathlib import Path
+
+    needle = str(path).encode()
+    proc_root = Path("/proc")
+    try:
+        entries = list(proc_root.iterdir())
+    except OSError:
+        return None
+    matches: list[int] = []
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        if pid == exclude_pid:
+            continue
+        try:
+            raw = (entry / "cmdline").read_bytes()
+        except OSError:
+            continue
+        parts = raw.split(b"\0")
+        # Exact argv shape: … xclip … -i <path>
+        base = Path(parts[0].decode(errors="replace")).name if parts and parts[0] else ""
+        if base != "xclip":
+            continue
+        try:
+            i_at = parts.index(b"-i")
+        except ValueError:
+            continue
+        if i_at + 1 >= len(parts) or parts[i_at + 1] != needle:
+            continue
+        matches.append(pid)
+    if not matches:
+        return None
+    # Newest PID wins (surviving fork child after parents exit).
+    return max(matches)
+
+
+def _finish_xclip(proc) -> None:
+    """Wait briefly for one xclip PID after paste; kill that PID if needed."""
+    global _last_xclip_proc
+    import subprocess
+
+    if proc is None:
+        return
+    try:
+        proc.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+            proc.wait(timeout=2)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    if _last_xclip_proc is proc:
+        _last_xclip_proc = None
+
+
+def _spawn_xclip(path, mime: str):
+    """Popen xclip (no -loops) and resolve the forked holder PID.
+
+    xclip 0.13 forks: the parent exits immediately; the child holds CLIPBOARD.
+    Omit -loops so WeChat probing cannot burn a finite request budget before
+    Ctrl+V. Caller must finish the returned holder after paste (or on failure).
+    """
+    import subprocess
+    import threading
+
+    env = _x_display_env()
+    holder: dict = {}
+    path_s = str(path)
+
+    def _start() -> None:
+        """Spawn xclip in a helper thread so the caller can bound wait time."""
+        try:
+            holder["proc"] = subprocess.Popen(
+                [
+                    "xclip",
+                    "-selection",
+                    "clipboard",
+                    "-t",
+                    mime,
+                    "-i",
+                    path_s,
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                env=env,
+                start_new_session=True,
+            )
+        except OSError as exc:
+            holder["error"] = str(exc)
+
+    thread = threading.Thread(target=_start, name="xclip-start", daemon=True)
+    thread.start()
+    thread.join(timeout=5)
+    if thread.is_alive():
+        stuck = holder.get("proc")
+        if stuck is not None:
+            try:
+                stuck.kill()
+            except OSError:
+                pass
+        return None, "xclip 启动超时（X/剪贴板无响应）"
+    if "error" in holder:
+        return None, f"xclip 写入剪贴板失败: {holder['error']}"
+    parent = holder.get("proc")
+    if parent is None:
+        return None, "xclip 写入剪贴板失败: 未启动"
+
+    # xclip 0.13 forks: wait for the parent to exit, then resolve the child.
+    # Never treat a still-living parent as the holder — it may exit a moment
+    # later and leave us tracking a dead PID while the child serves CLIPBOARD.
+    deadline = time.time() + 2.0
+    while time.time() < deadline and parent.poll() is None:
+        time.sleep(0.05)
+    try:
+        parent.wait(timeout=0.2)
+    except subprocess.TimeoutExpired:
+        pass
+
+    child_pid = None
+    while time.time() < deadline:
+        child_pid = _find_xclip_by_path(path_s, exclude_pid=parent.pid)
+        if child_pid is not None:
+            break
+        # No fork (unusual builds): parent itself is still the holder.
+        if parent.poll() is None and _find_xclip_by_path(path_s) == parent.pid:
+            child_pid = parent.pid
+            break
+        time.sleep(0.05)
+    if child_pid is None:
+        child_pid = _find_xclip_by_path(path_s, exclude_pid=parent.pid)
+    if child_pid is None and parent.poll() is None:
+        child_pid = parent.pid
+    if child_pid is None:
+        return None, "xclip 写入剪贴板失败: 找不到持有进程"
+    return _XclipHolder(child_pid), ""
+
+
+def _resolve_live_xclip(path, *, exclude_pid: int = 0):
+    """Return a holder for a still-live xclip cmdline match, else None."""
+    pid = _find_xclip_by_path(path, exclude_pid=exclude_pid)
+    if pid is None:
+        return None
+    holder = _XclipHolder(pid)
+    if holder.poll() is not None:
+        return None
+    # Confirm cmdline still looks like our holder (PID reuse guard).
+    if _find_xclip_by_path(path, exclude_pid=exclude_pid) != pid:
+        return None
+    return holder
+
+
+def _clipboard_readback_ok(path, mime: str) -> bool:
+    """True when CLIPBOARD yields the same bytes we asked xclip to hold."""
+    import subprocess
+
+    try:
+        expected = path.read_bytes() if hasattr(path, "read_bytes") else open(path, "rb").read()
+    except OSError:
+        return False
+    try:
+        out = subprocess.run(
+            [
+                "xclip",
+                "-selection",
+                "clipboard",
+                "-o",
+                "-t",
+                mime,
+            ],
+            capture_output=True,
+            timeout=3,
+            env=_x_display_env(),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return out.returncode == 0 and out.stdout == expected
+
+
+def _clipboard_hold_image(path, mime: str):
+    """Start xclip holding an image until we kill that PID after paste.
+
+    Runs outside UI_LOCK. Returns (holder, "") or (None, error). Success
+    requires a matching clipboard readback; the holder PID is re-resolved
+    after readback so transient fork parents are not tracked.
+    """
+    global _last_xclip_proc
+
+    # Drop only our previous holder so a stuck owner cannot block us.
+    if _last_xclip_proc is not None:
+        _finish_xclip(_last_xclip_proc)
+
+    proc, err = _spawn_xclip(path, mime)
+    if proc is None:
+        return None, err
+    # Confirm the X selection actually serves our bytes (not an empty CM).
+    if not _clipboard_readback_ok(path, mime):
+        _finish_xclip(proc)
+        # Readback can still succeed via a clipboard manager after our PID moved.
+        live = _resolve_live_xclip(path)
+        if live is not None:
+            _finish_xclip(live)
+        return None, "xclip 写入剪贴板失败: 回读内容不匹配"
+
+    # Re-resolve after readback: xclip may have double-forked; track the survivor.
+    live = _resolve_live_xclip(path, exclude_pid=0)
+    if live is None:
+        _send_image_log(f"holder gone after readback old_pid={proc.pid}; CM may own clip")
+        _finish_xclip(proc)
+        live = _XclipHolder(0)
+    elif live.pid != proc.pid:
+        _send_image_log(f"holder pid moved {proc.pid} -> {live.pid}")
+        # Do not kill the stale parent pid if it already exited; only drop ref.
+        if _last_xclip_proc is proc:
+            _last_xclip_proc = None
+    _last_xclip_proc = live
+    return live, ""
+
+
+def _clipboard_set_image(path, mime: str) -> tuple[bool, str]:
+    """Load an image into CLIPBOARD (hold until caller finishes the xclip PID)."""
+    proc, err = _clipboard_hold_image(path, mime)
+    if proc is None:
+        return False, err
+    return True, "ok"
+
+
+def _send_image_log(msg: str) -> None:
+    """Append one send_image progress line (visible in agent.log)."""
+    import sys
+
+    print(f"[send_image] {msg}", file=sys.stderr, flush=True)
+
+
+def _image_success_markers(mime: str) -> tuple[str, ...]:
+    """Placeholder texts WeChat shows for a pasted GIF vs still image.
+
+    Clipboard GIF paste becomes a normal image bubble (图片), not a sticker
+    emotion; still accept emotion placeholders when the client uses them.
+    """
+    if mime == "image/gif":
+        return ("[动画表情]", "[表情]", "[图片]", "图片")
+    return ("[图片]", "图片")
+
+
+def _image_success_types(mime: str) -> frozenset[str]:
+    """content_type values that count as a successful paste for this mime."""
+    if mime == "image/gif":
+        return frozenset({"emotion", "image"})
+    return frozenset({"image"})
+
+
+def _confirm_image_bubble(chat: str, mime: str, *, timeout: float = 4.0) -> bool:
+    """True when the newest text bubble looks like our pasted image/emotion."""
+    markers = _image_success_markers(mime)
+    want_types = _image_success_types(mime)
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            _name, msgs = list_messages(chat, limit=12)
+        except RuntimeError:
+            time.sleep(0.3)
+            continue
+        texts = [m for m in msgs if m.get("kind") == "TEXT"]
+        if texts:
+            latest = texts[-1]
+            body = (latest.get("text") or "").strip()
+            ctype = (latest.get("content_type") or "").strip().lower()
+            matched = ctype in want_types or any(mark in body for mark in markers)
+            # body in markers covers AT placeholders (图片) that selflog may miss.
+            if matched and (selflog.is_own(chat, body) or body in markers):
+                return True
+        time.sleep(0.35)
+    return False
+
+
+def _acquire_ui_lock(budget_s: float) -> bool:
+    """Try to take UI_LOCK within budget_s; False means do not block forever."""
+    from .ui import UI_LOCK
+
+    return bool(UI_LOCK.acquire(timeout=budget_s))
+
+
+def send_image(chat, data: bytes, mime: str = ""):
+    """Paste an image/GIF from the clipboard into the open chat and send it.
+
+    UI lock is only held for open_chat / click / paste / confirm — not while
+    starting xclip — so a clipboard hang cannot starve SubmitLogin or SendText.
+    Success requires the newest bubble to look like an emotion/image.
+    """
+    from .ui import UI_LOCK
+
+    payload = bytes(data or b"")
+    if not payload:
+        return False, "图片数据为空"
+    resolved_mime, suffix = _sniff_image_mime(payload, mime)
+    if resolved_mime == "application/octet-stream":
+        return False, "无法识别图片格式"
+
+    from .capture import MEDIA_DIR
+
+    MEDIA_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = MEDIA_DIR / f"send_{int(time.time() * 1000)}{suffix}"
+    try:
+        tmp.write_bytes(payload)
+    except OSError as exc:
+        return False, f"写临时图片失败: {exc}"
+
+    xclip_proc = None
+    target = chat or ""
+    try:
+        if not _acquire_ui_lock(_SEND_IMAGE_LOCK_BUDGET_S):
+            return False, "发图等待界面锁超时（避免阻塞登录）"
+        try:
+            blocked = _popup_guard()
+            if blocked:
+                return False, blocked
+            if chat:
+                _send_image_log(f"open_chat {chat!r}")
+                ok, detail = open_chat(chat)
+                if not ok:
+                    return False, detail
+            target = chat or current_chat()
+            _send_image_log(
+                f"target={target!r} mime={resolved_mime} bytes={len(payload)}"
+            )
+        finally:
+            UI_LOCK.release()
+
+        # Outside UI_LOCK: xclip must never block login / watch / send_text.
+        _send_image_log("starting xclip")
+        xclip_proc, detail = _clipboard_hold_image(tmp, resolved_mime)
+        if xclip_proc is None:
+            return False, detail
+        _send_image_log("clipboard ready; pasting")
+
+        if not _acquire_ui_lock(_SEND_IMAGE_LOCK_BUDGET_S):
+            return False, "发图粘贴等待界面锁超时（避免阻塞登录）"
+        try:
+            target = chat or current_chat()
+            rect = geometry.node_physical_rect("text", target)
+            if rect is None:
+                return False, "找不到输入框"
+            x, y, w, h = rect
+            try:
+                inputmod.click_at(x + w // 2, y + h // 2)
+                time.sleep(0.25)
+                inputmod.chord("Control_L", "v")
+                time.sleep(0.45)
+                inputmod.tap_key("Return")
+                time.sleep(0.6)
+            except Exception as exc:
+                return False, f"发图失败（X/输入）: {exc}"
+            markers = _image_success_markers(resolved_mime)
+            for mark in markers:
+                selflog.remember(target, mark)
+            if not _confirm_image_bubble(target, resolved_mime):
+                _send_image_log("confirm failed: bubble missing")
+                return (
+                    False,
+                    "剪贴板已写入但微信未出现表情/图片",
+                )
+            _send_image_log(f"sent ok markers={markers}")
+            return True, f"已粘贴发送图片到 {target} ({resolved_mime})"
+        finally:
+            UI_LOCK.release()
+    finally:
+        _finish_xclip(xclip_proc)
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 @synchronized
 def _wait_message_list(timeout=6.0, settle=2):
     """等消息列表渲染稳定后再解析。

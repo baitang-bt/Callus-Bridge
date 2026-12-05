@@ -15,23 +15,30 @@ from .ui import synchronized
 
 @synchronized
 def x11_windows():
+    """List viewable top-level X11 windows (closes Display after scan)."""
     d = display.Display()
-    root = d.screen().root
-    out = []
-    for w in root.query_tree().children:
+    try:
+        root = d.screen().root
+        out = []
+        for w in root.query_tree().children:
+            try:
+                if w.get_attributes().map_state != X.IsViewable:
+                    continue
+                g = w.get_geometry()
+                if g.width <= 1 or g.height <= 1:
+                    continue
+                cls = w.get_wm_class() or ("", "")
+                out.append({"id": w.id, "x": g.x, "y": g.y,
+                            "w": g.width, "h": g.height,
+                            "inst": cls[0], "cls": cls[1]})
+            except Exception:
+                continue
+        return out
+    finally:
         try:
-            if w.get_attributes().map_state != X.IsViewable:
-                continue
-            g = w.get_geometry()
-            if g.width <= 1 or g.height <= 1:
-                continue
-            cls = w.get_wm_class() or ("", "")
-            out.append({"id": w.id, "x": g.x, "y": g.y,
-                        "w": g.width, "h": g.height,
-                        "inst": cls[0], "cls": cls[1]})
+            d.close()
         except Exception:
-            continue
-    return out
+            pass
 
 
 @synchronized
