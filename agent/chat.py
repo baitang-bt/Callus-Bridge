@@ -16,6 +16,8 @@ import time
 
 from . import geometry, input as inputmod
 from . import selflog
+from .accessibility import named_rects
+from .update_dialog import UPDATE_TITLE_RE, pick_update_close_rect
 from .ui import synchronized
 
 TIME_RE = re.compile(r"^\s*(\d{1,2}:\d{2}|昨天|星期[一二三四五六日天]|\d{1,2}月\d{1,2}日|\d{4}年\d{1,2}月\d{1,2}日)\s*$")
@@ -343,23 +345,54 @@ def _foreign_windows():
             if w["id"] != main["id"] and w["w"] * w["h"] >= POPUP_MIN_AREA]
 
 
+def _update_changelog_present():
+    """无障碍树里是否还能看到版本更新日志标题。"""
+    try:
+        for role, name, _rect in named_rects():
+            if role == "label" and UPDATE_TITLE_RE.match((name or "").strip()):
+                return True
+    except Exception:
+        return False
+    return False
+
+
+def _dismiss_update_changelog():
+    """点掉版本更新日志弹层。成功点击返回 True。"""
+    try:
+        rect = pick_update_close_rect(named_rects())
+    except Exception:
+        return False
+    if rect is None:
+        return False
+    x, y, w, h = rect
+    inputmod.click_at(x + w // 2, y + h // 2)
+    time.sleep(0.6)
+    return True
+
+
 def _popup_guard():
     """确保界面处于「只有主窗口」的已知状态，否则返回错误说明。
 
     为什么必须这样：点击坐标是按无障碍节点算的，但**弹层是独立窗口且盖在上面**，
     X 会把点击投递给最顶层窗口 —— 于是「点会话列表」会打到弹层上的某个位置。
     实测就是这样从设置面板里点到过「退出登录」。
+
+    版本更新日志是另一种坑：它是**主窗口内的层**，不算独立窗口，Esc 也关不掉，
+    且树里有两个「关闭」（标题栏那个会直接退出登录），所以先按位置精确点掉它。
     """
     from . import input as inputmod
     extra = _foreign_windows()
-    if not extra:
+    if not extra and not _update_changelog_present():
         return None
-    for _ in range(2):                       # 先试着用 Esc 关掉
+    for _ in range(3):
+        _dismiss_update_changelog()
         inputmod.tap_key("Escape")
         time.sleep(0.5)
         extra = _foreign_windows()
-        if not extra:
+        if not extra and not _update_changelog_present():
             return None
+    if _update_changelog_present():
+        return "界面有挡路的版本更新日志，已放弃操作"
     labels = ", ".join(f"0x{w['id']:x}({w['w']}x{w['h']})" for w in extra[:3])
     return f"界面有挡路弹层，已放弃操作：{labels}"
 

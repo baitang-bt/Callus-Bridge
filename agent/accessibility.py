@@ -92,6 +92,45 @@ def find_first(predicate, max_depth=MAX_DEPTH):
 
 
 @synchronized
+def named_rects(max_depth=MAX_DEPTH):
+    """遍历所有应用，产出 (role, name, (x, y, w, h) | None) 三元组。
+
+    与 walk_all 的区别：这里额外取每个节点的屏幕矩形，用于「按真实位置点按钮」
+    （例如版本更新日志弹层的关闭按钮）；调用方拿到列表后在锁外判断即可。
+    """
+    out = []
+
+    def rec(node, depth):
+        if depth > max_depth:
+            return
+        try:
+            role = node.getRoleName() or ""
+            name = node.name or ""
+            rect = None
+            try:
+                ext = node.queryComponent().getExtents(pyatspi.DESKTOP_COORDS)
+                rect = (ext.x, ext.y, ext.width, ext.height)
+            except Exception:
+                pass
+            out.append((role, name, rect))
+        except Exception:
+            pass
+        try:
+            for i in range(node.childCount):
+                rec(node.getChildAtIndex(i), depth + 1)
+        except Exception:
+            pass
+
+    d = pyatspi.Registry.getDesktop(0)
+    for i in range(d.childCount):
+        try:
+            rec(d.getChildAtIndex(i), 0)
+        except Exception:
+            pass
+    return out
+
+
+@synchronized
 def walk_all(only_visible=True, max_depth=MAX_DEPTH):
     """遍历所有应用，产出节点字典列表。"""
     out = []
